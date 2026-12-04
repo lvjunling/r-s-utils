@@ -6,7 +6,8 @@ local EMBEDDED_JSON = nil
 
 if SETTINGS.mode == "collect" then
     local environment = (getgenv and getgenv()) or _G
-    SETTINGS.script_url = environment.GUI_LOCALIZER_URL or SETTINGS.script_url
+    local configured = environment.GUI_LOCALIZER_URL or SETTINGS.script_url
+    SETTINGS.script_url = type(configured) == "string" and configured:match("^%s*(.-)%s*$") or configured
 end
 
 local Players = game:GetService("Players")
@@ -387,11 +388,42 @@ if SETTINGS.mode == "collect" and type(Drawing) == "table" and type(Drawing.new)
     end
 end
 
+local function previewSource(source)
+    local snippet = source:gsub("^%s+", ""):gsub("[\r\n]+", " ")
+    local count, cutoff = 0, nil
+    for pos in snippet:gmatch("()[%z\1-\127\194-\244][\128-\191]*") do
+        count = count + 1
+        if count > 80 then
+            cutoff = pos - 1
+            break
+        end
+    end
+    if cutoff then return snippet:sub(1, cutoff) .. "..." end
+    if #snippet > 240 then return snippet:sub(1, 240) .. "..." end
+    return snippet
+end
+
 local function fetch(url)
-    assert(type(url) == "string" and url:match("^https://"), "请配置 HTTPS 脚本地址")
+    if type(url) ~= "string" then
+        return nil, "请配置 HTTPS 脚本地址"
+    end
+    url = url:match("^%s*(.-)%s*$")
+    if not url:match("^https://") then
+        return nil, "请配置 HTTPS 脚本地址"
+    end
+    local reasons = {}
     local success, source = pcall(function() return game:HttpGet(url) end)
-    if success and type(source) == "string" and #source > 0 then return source end
-    local requestFn = request or http_request or (syn and syn.request)
+    if success and type(source) == "string" and #source > 0 then
+        return source
+    end
+    if not success then
+        reasons[#reasons + 1] = "HttpGet: " .. tostring(source)
+    else
+        reasons[#reasons + 1] = "HttpGet 返回空内容"
+    end
+    local requestFn = request or http_request
+        or (type(http) == "table" and http.request)
+        or (type(syn) == "table" and syn.request)
     if type(requestFn) == "function" then
         local fetched, response = pcall(requestFn, { Url = url, Method = "GET" })
         if fetched and type(response) == "table" then
@@ -399,22 +431,76 @@ local function fetch(url)
             if code and code >= 200 and code < 300 and type(response.Body) == "string" and #response.Body > 0 then
                 return response.Body
             end
+            if code then
+                local statusText = "request HTTP " .. tostring(code)
+                if type(response.StatusMessage) == "string" and response.StatusMessage ~= "" then
+                    statusText = statusText .. " " .. response.StatusMessage
+                end
+                if code >= 200 and code < 300 then
+                    statusText = statusText .. " 返回空内容"
+                end
+                reasons[#reasons + 1] = statusText
+            else
+                reasons[#reasons + 1] = "request 返回无效响应"
+            end
+        elseif not fetched then
+            reasons[#reasons + 1] = "request: " .. tostring(response)
+        else
+            reasons[#reasons + 1] = "request 返回非表响应"
         end
     end
-    error("下载失败，请检查 URL、网络与执行器的 HTTP 支持")
+    return nil, table.concat(reasons, "；")
+end
+
+local function reportStageError(stage, detail, hint)
+    report(stage .. "：" .. tostring(detail))
+    if hint then
+        warn("[界面汉化工具] " .. hint)
+    end
+    if SETTINGS.mode == "collect" and output and output.Parent and not selectedGui then
+        local lines = {
+            "[" .. stage .. "]",
+            "入口 URL: " .. tostring(SETTINGS.script_url),
+            "错误信息: " .. tostring(detail),
+        }
+        if hint then lines[#lines + 1] = "排查提示: " .. hint end
+        output.Text = table.concat(lines, "\n")
+    end
 end
 
 task.spawn(function()
-    local success, err = pcall(function()
-        local source = fetch(SETTINGS.script_url)
-        assert(type(loadstring) == "function", "执行器缺少 loadstring")
-        local fn, compileError = loadstring(source)
-        assert(fn, compileError)
-        fn()
-    end)
-    if not success then
-        report("脚本运行出错：" .. tostring(err))
-    elseif SETTINGS.mode == "collect" then
+    local source, fetchErr = fetch(SETTINGS.script_url)
+    if not source then
+        reportStageError(
+            "下载入口脚本失败",
+            fetchErr,
+            "请检查入口 URL 是否可访问、网络是否正常，或执行器是否支持 HttpGet/request。"
+        )
+        return
+    end
+    if type(loadstring) ~= "function" then
+        reportStageError("加载环境异常", "执行器缺少 loadstring")
+        return
+    end
+    local fn, compileErr = loadstring(source)
+    if not fn then
+        reportStageError(
+            "编译入口脚本失败",
+            compileErr,
+            "入口 URL 返回内容不是有效 Lua（开头：" .. previewSource(source) .. "），可能返回了错误页或被拦截。"
+        )
+        return
+    end
+    local okRun, runErr = pcall(fn)
+    if not okRun then
+        reportStageError(
+            "目标脚本内部运行出错",
+            runErr,
+            "入口脚本已成功下载（" .. tostring(#source) .. " 字节）并开始执行，该错误由目标脚本自身抛出（若是 404/HTTP 错误，通常是目标脚本内部二次请求的远程地址已失效）。"
+        )
+        return
+    end
+    if SETTINGS.mode == "collect" then
         report("脚本已执行；请点击“点选界面”，然后点击目标窗口标题栏")
     end
 end)
