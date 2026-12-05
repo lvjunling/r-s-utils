@@ -49,21 +49,106 @@ local function report(message)
     warn("[界面汉化工具] " .. message)
 end
 
+local JSON_ESCAPES = {
+    ['"'] = '\\"',
+    ['\\'] = '\\\\',
+    ['\b'] = '\\b',
+    ['\f'] = '\\f',
+    ['\n'] = '\\n',
+    ['\r'] = '\\r',
+    ['\t'] = '\\t',
+}
+
+local function isValidUtf8(text)
+    if type(utf8) == "table" and type(utf8.len) == "function" then
+        local ok, len = pcall(utf8.len, text)
+        if ok then return len ~= nil end
+    end
+    local i, len = 1, #text
+    while i <= len do
+        local b1 = text:byte(i)
+        if b1 <= 0x7F then
+            i = i + 1
+        elseif b1 >= 0xC2 and b1 <= 0xDF then
+            local b2 = text:byte(i + 1)
+            if not b2 or b2 < 0x80 or b2 > 0xBF then return false end
+            i = i + 2
+        elseif b1 >= 0xE0 and b1 <= 0xEF then
+            local b2, b3 = text:byte(i + 1, i + 2)
+            if not b2 or not b3 or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF then return false end
+            if b1 == 0xE0 and b2 < 0xA0 then return false end
+            if b1 == 0xED and b2 >= 0xA0 then return false end
+            i = i + 3
+        elseif b1 >= 0xF0 and b1 <= 0xF4 then
+            local b2, b3, b4 = text:byte(i + 1, i + 3)
+            if not b2 or not b3 or not b4
+                or b2 < 0x80 or b2 > 0xBF
+                or b3 < 0x80 or b3 > 0xBF
+                or b4 < 0x80 or b4 > 0xBF then return false end
+            if b1 == 0xF0 and b2 < 0x90 then return false end
+            if b1 == 0xF4 and b2 > 0x8F then return false end
+            i = i + 4
+        else
+            return false
+        end
+    end
+    return true
+end
+
+local function escapeJsonString(text)
+    local escaped = text:gsub('[%z\1-\31\\"]', function(ch)
+        return JSON_ESCAPES[ch] or string.format("\\u%04x", ch:byte())
+    end)
+    return '"' .. escaped .. '"'
+end
+
+local function encodeJsonString(text)
+    if type(text) ~= "string" then return nil end
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(text) end)
+    if ok and type(encoded) == "string" then
+        return encoded
+    end
+    -- HttpService:JSONEncode 遇到非 UTF-8 字节、孤立代理项或特殊字符会抛 "Can't convert to JSON"。
+    if not isValidUtf8(text) then
+        return nil
+    end
+    local manual = escapeJsonString(text)
+    local okHasDecode, decodeFn = pcall(function() return HttpService.JSONDecode end)
+    if okHasDecode and type(decodeFn) == "function" then
+        local okDec, decoded = pcall(function() return HttpService:JSONDecode("[" .. manual .. "]") end)
+        if not okDec or type(decoded) ~= "table" or decoded[1] ~= text then
+            return nil
+        end
+    end
+    return manual
+end
+
 local function snapshot()
     local keys = {}
     for text in pairs(originals) do keys[#keys + 1] = text end
     table.sort(keys)
+    local encodedKeys, skipped = {}, 0
+    for _, text in ipairs(keys) do
+        local encoded = encodeJsonString(text)
+        if encoded then
+            encodedKeys[#encodedKeys + 1] = encoded
+        else
+            skipped = skipped + 1
+        end
+    end
+    local urlText = tostring(SETTINGS.script_url or "")
+    local encodedUrl = encodeJsonString(urlText) or escapeJsonString(urlText)
     local lines = {
         '{', '  "version": 1,',
-        '  "script_url": ' .. HttpService:JSONEncode(SETTINGS.script_url) .. ',',
+        '  "script_url": ' .. encodedUrl .. ',',
         '  "translations": {'
     }
-    for index, text in ipairs(keys) do
-        lines[#lines + 1] = "    " .. HttpService:JSONEncode(text) .. ': ""' .. (index < #keys and ',' or '')
+    for index, encoded in ipairs(encodedKeys) do
+        lines[#lines + 1] = "    " .. encoded .. ': ""' .. (index < #encodedKeys and ',' or '')
     end
     lines[#lines + 1] = '  }'
     lines[#lines + 1] = '}'
-    return table.concat(lines, '\n'), #keys
+    return table.concat(lines, '\n'), #encodedKeys, skipped
 end
 
 if SETTINGS.mode == "collect" then
@@ -149,13 +234,14 @@ if SETTINGS.mode == "collect" then
     end
     button("复制 JSON", 0.66, -82, function()
         if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
-        local json, count = snapshot()
-        output.Text = json
+        local json, count, skipped = snapshot()
+        pcall(function() output.Text = json end)
+        local suffix = skipped > 0 and ("（已跳过 " .. skipped .. " 条异常字符）") or ""
         local copyFn = setclipboard or toclipboard or (type(Clipboard) == "table" and Clipboard.set)
         if type(copyFn) == "function" then
             local copied, err = pcall(copyFn, json)
             if copied then
-                report("已复制 " .. count .. " 条文字的 JSON")
+                report("已复制 " .. count .. " 条文字的 JSON" .. suffix)
             else
                 selectOutputForManualCopy(json, "剪贴板复制失败（" .. tostring(err) .. "），已选中 JSON，请手动复制")
             end
@@ -165,10 +251,11 @@ if SETTINGS.mode == "collect" then
     end)
     button("导出 JSON", 0, -42, function()
         if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
-        local json, count = snapshot()
-        output.Text = json
+        local json, count, skipped = snapshot()
+        pcall(function() output.Text = json end)
         local saved = type(writefile) == "function" and pcall(writefile, exportPath, json)
-        report(string.format("已采集 %d 条；文件：%s", count, saved and exportPath or "未保存，请使用复制按钮"))
+        local suffix = skipped > 0 and ("（跳过 " .. skipped .. " 条异常字符）") or ""
+        report(string.format("已采集 %d 条%s；文件：%s", count, suffix, saved and exportPath or "未保存，请使用复制按钮"))
     end)
     button("最小化界面", 0.33, -42, function()
         frame.Visible = false
@@ -321,11 +408,12 @@ refreshCollection = function()
         end
         if success and type(text) == "string" and text:find("%S") then originals[text] = true end
     end
-    local json, count = snapshot()
+    local json, count, skipped = snapshot()
     output.TextEditable = false
-    output.Text = json
-    report(string.format("目标：%s；已刷新 %d 条", selectedGui.Name, count))
-    return count
+    pcall(function() output.Text = json end)
+    local suffix = skipped > 0 and string.format("（跳过 %d 条异常字符）", skipped) or ""
+    report(string.format("目标：%s；已刷新 %d 条%s", selectedGui.Name, count, suffix))
+    return count, skipped
 end
 
 -- 选择整个 ScreenGui，避免标题栏与内容区为兄弟节点时漏采内容；跳过承载工具面板的容器根。
@@ -500,9 +588,11 @@ if SETTINGS.mode == "collect" then
             if restore then restore.Visible = false end
             if target then
                 selectedGui = target
-                local okRefresh, countOrErr = pcall(refreshCollection)
+                local okRefresh, countOrErr, skipped = pcall(refreshCollection)
                 if okRefresh and countOrErr then
-                    report(countOrErr > 0 and string.format("已选；采集 %d 条", countOrErr)
+                    local suffix = (skipped and skipped > 0)
+                        and string.format("（跳过 %d 条异常字符）", skipped) or ""
+                    report(countOrErr > 0 and string.format("已选；采集 %d 条%s", countOrErr, suffix)
                         or (drawingCapture and "0 条；未发现可见自绘文字" or "0 条；不支持 Drawing 采集"))
                 elseif not okRefresh then
                     report("采集所选界面出错：" .. tostring(countOrErr))
