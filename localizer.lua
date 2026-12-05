@@ -23,6 +23,9 @@ local panel, frame, restore, pickerOverlay, cancelPick, status, output
 local cancelPicking
 local exportPath = "gui_strings.json"
 local selectedGui
+local selectedConn
+local lastShownCount = 0
+local collectCurrentTarget
 local refreshCollection
 local picking = false
 local roots = {}
@@ -190,7 +193,7 @@ if SETTINGS.mode == "collect" then
     output.MultiLine = true
     output.ClearTextOnFocus = false
     output.TextEditable = false
-    output.Text = "先选择脚本界面；刷新会清空历史记录并重新扫描当前界面。"
+    output.Text = "先点选脚本界面；切换功能页后点“刷新采集”或重新展开会自动累计合并，换选其他窗口时重置。"
     output.Parent = frame
     local function button(text, x, y, callback)
         local btn = Instance.new("TextButton")
@@ -222,7 +225,7 @@ if SETTINGS.mode == "collect" then
         if restore then restore.Visible = false end
         if pickerOverlay then pickerOverlay.Visible = true end
     end)
-    button("刷新采集", 0.33, -82, function() refreshCollection() end)
+    button("刷新采集", 0.33, -82, function() refreshCollection(false) end)
     local function selectOutputForManualCopy(json, message)
         output.TextEditable = true
         pcall(function()
@@ -234,7 +237,9 @@ if SETTINGS.mode == "collect" then
     end
     button("复制 JSON", 0.66, -82, function()
         if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
+        if collectCurrentTarget then pcall(collectCurrentTarget) end
         local json, count, skipped = snapshot()
+        lastShownCount = count
         pcall(function() output.Text = json end)
         local suffix = skipped > 0 and ("（已跳过 " .. skipped .. " 条异常字符）") or ""
         local copyFn = setclipboard or toclipboard or (type(Clipboard) == "table" and Clipboard.set)
@@ -251,7 +256,9 @@ if SETTINGS.mode == "collect" then
     end)
     button("导出 JSON", 0, -42, function()
         if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
+        if collectCurrentTarget then pcall(collectCurrentTarget) end
         local json, count, skipped = snapshot()
+        lastShownCount = count
         pcall(function() output.Text = json end)
         local saved = type(writefile) == "function" and pcall(writefile, exportPath, json)
         local suffix = skipped > 0 and ("（跳过 " .. skipped .. " 条异常字符）") or ""
@@ -264,6 +271,9 @@ if SETTINGS.mode == "collect" then
     restore = button("展开汉化界面", 0, -42, function()
         frame.Visible = true
         restore.Visible = false
+        if selectedGui and selectedGui.Parent and refreshCollection then
+            pcall(refreshCollection, false)
+        end
     end)
     restore.Name = "RestoreLocalizer"
     restore.Size = UDim2.fromOffset(160, 44)
@@ -377,15 +387,14 @@ for _, root in ipairs(roots) do
     end
 end
 
-refreshCollection = function()
-    if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
-    originals = {}
+collectCurrentTarget = function()
+    if not selectedGui or not selectedGui.Parent then return end
     local objects = {}
     pcall(function() objects = selectedGui:GetDescendants() end)
     table.insert(objects, selectedGui)
     for _, obj in ipairs(objects) do
         if not (panel and (obj == panel or pcall(function() return obj:IsDescendantOf(panel) end) and obj:IsDescendantOf(panel))) then
-            -- 重扫时直接读取当前值，已有控件继续使用原连接。
+            -- 增量合并当前界面的全部文字，已有控件继续使用原连接。
             local okProp, property = pcall(function()
                 return (obj:IsA("TextLabel") or obj:IsA("TextButton")) and "Text"
                     or (obj:IsA("TextBox") and "PlaceholderText")
@@ -408,12 +417,28 @@ refreshCollection = function()
         end
         if success and type(text) == "string" and text:find("%S") then originals[text] = true end
     end
+end
+
+refreshCollection = function(reset)
+    if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
+    if reset then
+        originals = {}
+        lastShownCount = 0
+    end
+    collectCurrentTarget()
     local json, count, skipped = snapshot()
+    local added = count - lastShownCount
+    if added < 0 then added = 0 end
+    lastShownCount = count
     output.TextEditable = false
     pcall(function() output.Text = json end)
     local suffix = skipped > 0 and string.format("（跳过 %d 条异常字符）", skipped) or ""
-    report(string.format("目标：%s；已刷新 %d 条%s", selectedGui.Name, count, suffix))
-    return count, skipped
+    if reset then
+        report(string.format("目标：%s；已采集 %d 条%s", selectedGui.Name, count, suffix))
+    else
+        report(string.format("目标：%s；累计 %d 条（新增 %d 条）%s", selectedGui.Name, count, added, suffix))
+    end
+    return count, skipped, added
 end
 
 -- 选择整个 ScreenGui，避免标题栏与内容区为兄弟节点时漏采内容；跳过承载工具面板的容器根。
@@ -587,13 +612,28 @@ if SETTINGS.mode == "collect" then
             frame.Visible = true
             if restore then restore.Visible = false end
             if target then
-                selectedGui = target
-                local okRefresh, countOrErr, skipped = pcall(refreshCollection)
+                local isNewTarget = (target ~= selectedGui)
+                if isNewTarget then
+                    if selectedConn then
+                        pcall(function() selectedConn:Disconnect() end)
+                        selectedConn = nil
+                    end
+                    selectedGui = target
+                    pcall(function()
+                        selectedConn = track(target.DescendantAdded:Connect(function(obj) task.defer(hook, obj) end))
+                    end)
+                end
+                local okRefresh, countOrErr, skipped, added = pcall(refreshCollection, isNewTarget)
                 if okRefresh and countOrErr then
                     local suffix = (skipped and skipped > 0)
                         and string.format("（跳过 %d 条异常字符）", skipped) or ""
-                    report(countOrErr > 0 and string.format("已选；采集 %d 条%s", countOrErr, suffix)
-                        or (drawingCapture and "0 条；未发现可见自绘文字" or "0 条；不支持 Drawing 采集"))
+                    if countOrErr <= 0 then
+                        report(drawingCapture and "0 条；未发现可见自绘文字" or "0 条；不支持 Drawing 采集")
+                    elseif isNewTarget then
+                        report(string.format("已选；采集 %d 条%s", countOrErr, suffix))
+                    else
+                        report(string.format("已累计 %d 条（新增 %d 条）%s", countOrErr, added or 0, suffix))
+                    end
                 elseif not okRefresh then
                     report("采集所选界面出错：" .. tostring(countOrErr))
                 end
