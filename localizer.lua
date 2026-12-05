@@ -13,11 +13,14 @@ end
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
+local okGuiService, GuiService = pcall(function() return game:GetService("GuiService") end)
+if not okGuiService then GuiService = nil end
 local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
 local connections, originals = {}, {}
 local active = true
 local translations = {}
-local panel, status, output
+local panel, frame, restore, pickerOverlay, cancelPick, status, output
+local cancelPicking
 local exportPath = "gui_strings.json"
 local selectedGui
 local refreshCollection
@@ -73,7 +76,7 @@ if SETTINGS.mode == "collect" then
         local success, hidden = pcall(gethui)
         if success and hidden then pcall(function() panel.Parent = hidden end) end
     end
-    local frame = Instance.new("Frame")
+    frame = Instance.new("Frame")
     frame.Size = UDim2.new(0.9, 0, 0.65, 0)
     frame.Position = UDim2.fromScale(0.05, 0.05)
     frame.BackgroundColor3 = Color3.fromRGB(28, 30, 38)
@@ -117,25 +120,47 @@ if SETTINGS.mode == "collect" then
         track(btn.Activated:Connect(callback))
         return btn
     end
+    cancelPicking = function()
+        if not picking then return end
+        picking = false
+        if pickerOverlay then pickerOverlay.Visible = false end
+        panel.Enabled = true
+        frame.Visible = true
+        if restore then restore.Visible = false end
+        report("已取消点选")
+    end
     button("点选界面", 0, -82, function()
         picking = true
-        report("请点击目标窗口标题栏或空白区域；按 Esc 取消")
-        panel.Enabled = false
+        report("请点击目标窗口标题栏或空白区域；点击底部按钮或按 Esc 取消")
+        -- gethui() 下嵌套 ScreenGui 的 Enabled=false 可能不生效，直接隐藏主面板并启用点选遮罩。
+        frame.Visible = false
+        if restore then restore.Visible = false end
+        if pickerOverlay then pickerOverlay.Visible = true end
     end)
     button("刷新采集", 0.33, -82, function() refreshCollection() end)
+    local function selectOutputForManualCopy(json, message)
+        output.TextEditable = true
+        pcall(function()
+            output:CaptureFocus()
+            output.CursorPosition = #json + 1
+            output.SelectionStart = 1
+        end)
+        report(message)
+    end
     button("复制 JSON", 0.66, -82, function()
         if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
         local json, count = snapshot()
         output.Text = json
-        if type(setclipboard) == "function" then
-            local copied, err = pcall(setclipboard, json)
-            report(copied and ("已复制 " .. count .. " 条文字的 JSON") or ("复制失败：" .. tostring(err)))
+        local copyFn = setclipboard or toclipboard or (type(Clipboard) == "table" and Clipboard.set)
+        if type(copyFn) == "function" then
+            local copied, err = pcall(copyFn, json)
+            if copied then
+                report("已复制 " .. count .. " 条文字的 JSON")
+            else
+                selectOutputForManualCopy(json, "剪贴板复制失败（" .. tostring(err) .. "），已选中 JSON，请手动复制")
+            end
         else
-            output.TextEditable = true
-            output:CaptureFocus()
-            output.CursorPosition = #json + 1
-            output.SelectionStart = 1
-            report("执行器缺少剪贴板接口，已选中 JSON，请手动复制")
+            selectOutputForManualCopy(json, "执行器缺少剪贴板接口，已选中 JSON，请手动复制")
         end
     end)
     button("导出 JSON", 0, -42, function()
@@ -145,7 +170,6 @@ if SETTINGS.mode == "collect" then
         local saved = type(writefile) == "function" and pcall(writefile, exportPath, json)
         report(string.format("已采集 %d 条；文件：%s", count, saved and exportPath or "未保存，请使用复制按钮"))
     end)
-    local restore
     button("最小化界面", 0.33, -42, function()
         frame.Visible = false
         restore.Visible = true
@@ -159,8 +183,31 @@ if SETTINGS.mode == "collect" then
     restore.Position = frame.Position
     restore.Visible = false
     restore.Parent = panel
+    pickerOverlay = Instance.new("TextButton")
+    pickerOverlay.Name = "GuiLocalizerPicker"
+    pickerOverlay.Size = UDim2.new(1, 0, 1, 100)
+    pickerOverlay.Position = UDim2.fromOffset(0, -100)
+    pickerOverlay.BackgroundColor3 = Color3.new(0, 0, 0)
+    pickerOverlay.BackgroundTransparency = 0.88
+    pickerOverlay.AutoButtonColor = false
+    pickerOverlay.Text = ""
+    pickerOverlay.Visible = false
+    pickerOverlay.ZIndex = 100
+    pickerOverlay.Parent = panel
+    cancelPick = Instance.new("TextButton")
+    cancelPick.Name = "CancelLocalizerPick"
+    cancelPick.Size = UDim2.fromOffset(260, 40)
+    cancelPick.Position = UDim2.new(0.5, -130, 1, -56)
+    cancelPick.BackgroundColor3 = Color3.fromRGB(165, 55, 55)
+    cancelPick.TextColor3 = Color3.new(1, 1, 1)
+    cancelPick.TextSize = 14
+    cancelPick.Text = "点选模式：点目标窗口（点此取消）"
+    cancelPick.ZIndex = 101
+    cancelPick.Parent = pickerOverlay
+    track(cancelPick.Activated:Connect(cancelPicking))
     button("结束采集", 0.66, -42, function()
         active = false
+        picking = false
         restoreDrawingNew()
         for _, connection in ipairs(connections) do connection:Disconnect() end
         panel:Destroy()
@@ -209,6 +256,18 @@ if type(gethui) == "function" then
     local success, hidden = pcall(gethui)
     if success and hidden then roots[#roots + 1] = hidden end
 end
+local function isContainerRoot(obj)
+    if obj == panel then return true end
+    if panel then
+        local okDesc, isDesc = pcall(function() return panel:IsDescendantOf(obj) end)
+        if okDesc and isDesc then return true end
+    end
+    for _, root in ipairs(roots) do
+        if obj == root then return true end
+    end
+    return false
+end
+
 local seen = {}
 for _, root in ipairs(roots) do
     if not seen[root] then
@@ -216,7 +275,12 @@ for _, root in ipairs(roots) do
         if SETTINGS.mode == "collect" then
             pcall(function()
                 for _, obj in ipairs(root:GetDescendants()) do
-                    if obj:IsA("ScreenGui") and obj ~= panel then baselineGuis[obj] = true end
+                    if obj:IsA("ScreenGui") and not isContainerRoot(obj) then baselineGuis[obj] = true end
+                end
+            end)
+            pcall(function()
+                for _, child in ipairs(root:GetChildren()) do
+                    if child:IsA("GuiObject") and not isContainerRoot(child) then baselineGuis[child] = true end
                 end
             end)
         end
@@ -229,16 +293,23 @@ end
 refreshCollection = function()
     if not selectedGui or not selectedGui.Parent then report("请先选择脚本界面") return end
     originals = {}
-    local objects = selectedGui:GetDescendants()
+    local objects = {}
+    pcall(function() objects = selectedGui:GetDescendants() end)
     table.insert(objects, selectedGui)
     for _, obj in ipairs(objects) do
-        -- 重扫时直接读取当前值，已有控件继续使用原连接。
-        local property = (obj:IsA("TextLabel") or obj:IsA("TextButton")) and "Text"
-            or (obj:IsA("TextBox") and "PlaceholderText")
-        if property then
-            local text = obj[property]
-            if text ~= "" and text:find("%S") then originals[text] = true end
-            hook(obj)
+        if not (panel and (obj == panel or pcall(function() return obj:IsDescendantOf(panel) end) and obj:IsDescendantOf(panel))) then
+            -- 重扫时直接读取当前值，已有控件继续使用原连接。
+            local okProp, property = pcall(function()
+                return (obj:IsA("TextLabel") or obj:IsA("TextButton")) and "Text"
+                    or (obj:IsA("TextBox") and "PlaceholderText")
+            end)
+            if okProp and property then
+                local okText, text = pcall(function() return obj[property] end)
+                if okText and type(text) == "string" and text ~= "" and text:find("%S") then
+                    originals[text] = true
+                end
+                pcall(hook, obj)
+            end
         end
     end
     for obj in pairs(drawingTexts) do
@@ -251,68 +322,157 @@ refreshCollection = function()
         if success and type(text) == "string" and text:find("%S") then originals[text] = true end
     end
     local json, count = snapshot()
+    output.TextEditable = false
     output.Text = json
     report(string.format("目标：%s；已刷新 %d 条", selectedGui.Name, count))
     return count
 end
 
--- 选择整个 ScreenGui，避免标题栏与内容区为兄弟节点时漏采内容。
+-- 选择整个 ScreenGui，避免标题栏与内容区为兄弟节点时漏采内容；跳过承载工具面板的容器根。
 local function windowFor(obj)
-    if panel and (obj == panel or obj:IsDescendantOf(panel)) then return nil end
-    local screenGui = obj:FindFirstAncestorWhichIsA("ScreenGui")
-    if screenGui then return screenGui end
-    local window = obj
-    while window.Parent and window.Parent:IsA("GuiObject") do
-        window = window.Parent
+    if not obj then return nil end
+    if panel then
+        if obj == panel then return nil end
+        local okDesc, inPanel = pcall(function() return obj:IsDescendantOf(panel) end)
+        if okDesc and inPanel then return nil end
     end
-    return window:IsA("GuiObject") and window or nil
+    local ancestor = obj
+    while ancestor do
+        local okGui, isScreenGui = pcall(function() return ancestor:IsA("ScreenGui") end)
+        if okGui and isScreenGui and not isContainerRoot(ancestor) then
+            return ancestor
+        end
+        local okParent, parent = pcall(function() return ancestor.Parent end)
+        ancestor = okParent and parent or nil
+    end
+    local window = obj
+    while true do
+        local okParent, parent = pcall(function() return window.Parent end)
+        if not okParent or not parent then break end
+        local okGui, isGui = pcall(function() return parent:IsA("GuiObject") end)
+        if not okGui or not isGui or isContainerRoot(parent) then break end
+        window = parent
+    end
+    local okWindow, isGui = pcall(function() return window:IsA("GuiObject") end)
+    return okWindow and isGui and not isContainerRoot(window) and window or nil
 end
 
 local function hasCollectibleText(root)
     local found = false
-    pcall(function()
-        local objects = root:GetDescendants()
-        table.insert(objects, root)
-        for _, obj in ipairs(objects) do
-            local text = (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Text
-                or (obj:IsA("TextBox") and obj.PlaceholderText)
-            if type(text) == "string" and text:find("%S") then found = true break end
+    local objects = {}
+    pcall(function() objects = root:GetDescendants() end)
+    table.insert(objects, root)
+    for _, obj in ipairs(objects) do
+        local okText, text = pcall(function()
+            if obj:IsA("TextLabel") or obj:IsA("TextButton") then return obj.Text end
+            if obj:IsA("TextBox") then return obj.PlaceholderText end
+            return nil
+        end)
+        if okText and type(text) == "string" and text:find("%S") then
+            found = true
+            break
         end
-    end)
+    end
     return found
 end
 
 local function visibleAt(obj, point)
-    if not obj:IsA("GuiObject") then return false end
-    local position, size = obj.AbsolutePosition, obj.AbsoluteSize
-    if point.X < position.X or point.Y < position.Y
-        or point.X >= position.X + size.X or point.Y >= position.Y + size.Y then return false end
-    local ancestor = obj
-    while ancestor do
-        if ancestor:IsA("GuiObject") and not ancestor.Visible then return false end
-        if ancestor:IsA("ScreenGui") and not ancestor.Enabled then return false end
-        ancestor = ancestor.Parent
-    end
-    return true
+    local okHit, hit = pcall(function()
+        if not obj:IsA("GuiObject") then return false end
+        local position, size = obj.AbsolutePosition, obj.AbsoluteSize
+        if size.X <= 0 or size.Y <= 0 then return false end
+        if point.X < position.X or point.Y < position.Y
+            or point.X >= position.X + size.X or point.Y >= position.Y + size.Y then return false end
+        local ancestor = obj
+        while ancestor do
+            if ancestor:IsA("GuiObject") and not ancestor.Visible then return false end
+            if ancestor:IsA("ScreenGui") and not ancestor.Enabled then return false end
+            ancestor = ancestor.Parent
+        end
+        return true
+    end)
+    return okHit and hit
 end
 
-local function pickWindow(point)
+local function isPainted(obj)
+    local okPainted, painted = pcall(function()
+        if (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox"))
+            and (obj.TextTransparency or 0) < 1 then
+            return true
+        end
+        if (obj:IsA("ImageLabel") or obj:IsA("ImageButton"))
+            and (obj.ImageTransparency or 0) < 1 and obj.Image ~= "" then
+            return true
+        end
+        return (obj.BackgroundTransparency or 1) < 1
+    end)
+    return okPainted and painted
+end
+
+local function displayOrderFor(obj)
+    local okOrder, order = pcall(function()
+        local screenGui = obj:IsA("ScreenGui") and obj or obj:FindFirstAncestorWhichIsA("ScreenGui")
+        return screenGui and screenGui.DisplayOrder or 0
+    end)
+    return okOrder and order or 0
+end
+
+local function pickWindow(insetPoint, screenPoint)
+    local points = { insetPoint }
+    if screenPoint and (screenPoint.X ~= insetPoint.X or screenPoint.Y ~= insetPoint.Y) then
+        points[2] = screenPoint
+    end
     local fallback, textFallback
     local checked = {}
     for index = #roots, 1, -1 do
         local root = roots[index]
-        local ok, hits = pcall(function()
-            return root:GetGuiObjectsAtPosition(point.X, point.Y)
+        local hits
+        local okPos, directHits = pcall(function()
+            return root:GetGuiObjectsAtPosition(insetPoint.X, insetPoint.Y)
         end)
-        if not ok or type(hits) ~= "table" then
-            -- gethui 可能返回 Folder，使用其可见控件矩形作为回退。
+        if okPos and type(directHits) == "table" then
             hits = {}
-            pcall(function()
-                for _, obj in ipairs(root:GetDescendants()) do
-                    if visibleAt(obj, point) then hits[#hits + 1] = obj end
+            for _, item in ipairs(directHits) do hits[#hits + 1] = item end
+            if points[2] then
+                local okAlt, altHits = pcall(function()
+                    return root:GetGuiObjectsAtPosition(points[2].X, points[2].Y)
+                end)
+                if okAlt and type(altHits) == "table" then
+                    for _, item in ipairs(altHits) do hits[#hits + 1] = item end
                 end
+            end
+        else
+            -- CoreGui / gethui 不支持 GetGuiObjectsAtPosition，使用可见控件矩形作为回退。
+            local entries = {}
+            local descendants = {}
+            pcall(function() descendants = root:GetDescendants() end)
+            for _, obj in ipairs(descendants) do
+                if not (panel and (obj == panel or pcall(function() return obj:IsDescendantOf(panel) end) and obj:IsDescendantOf(panel))) then
+                    local matched = false
+                    for _, pt in ipairs(points) do
+                        if visibleAt(obj, pt) then
+                            matched = true
+                            break
+                        end
+                    end
+                    if matched then
+                        local okZ, z = pcall(function() return obj.ZIndex end)
+                        entries[#entries + 1] = {
+                            obj = obj,
+                            painted = isPainted(obj) and 1 or 0,
+                            order = displayOrderFor(obj),
+                            z = okZ and type(z) == "number" and z or 0,
+                        }
+                    end
+                end
+            end
+            table.sort(entries, function(a, b)
+                if a.painted ~= b.painted then return a.painted > b.painted end
+                if a.order ~= b.order then return a.order > b.order end
+                return a.z > b.z
             end)
-            table.sort(hits, function(a, b) return a.ZIndex > b.ZIndex end)
+            hits = {}
+            for _, entry in ipairs(entries) do hits[#hits + 1] = entry.obj end
         end
         for _, obj in ipairs(hits) do
             local window = windowFor(obj)
@@ -330,36 +490,67 @@ local function pickWindow(point)
 end
 
 if SETTINGS.mode == "collect" then
-    track(UserInputService.InputBegan:Connect(function(input)
-        if not picking then return end
-        if input.KeyCode == Enum.KeyCode.Escape then
-            picking = false
-            panel.Enabled = true
-            report("已取消点选")
-            return
-        end
-        if input.UserInputType ~= Enum.UserInputType.MouseButton1
-            and input.UserInputType ~= Enum.UserInputType.Touch then return end
-        local point = input.UserInputType == Enum.UserInputType.Touch
-            and Vector2.new(input.Position.X, input.Position.Y) or UserInputService:GetMouseLocation()
-        local target = pickWindow(point)
-        picking = false
+    local function finishPicking(target)
         -- 等本次点击结束再显示采集面板，避免挡住目标点击。
         task.defer(function()
             if not active then return end
+            if pickerOverlay then pickerOverlay.Visible = false end
             panel.Enabled = true
+            frame.Visible = true
+            if restore then restore.Visible = false end
             if target then
                 selectedGui = target
-                local count = refreshCollection()
-                if count then
-                    report(count > 0 and string.format("已选；采集 %d 条", count)
+                local okRefresh, countOrErr = pcall(refreshCollection)
+                if okRefresh and countOrErr then
+                    report(countOrErr > 0 and string.format("已选；采集 %d 条", countOrErr)
                         or (drawingCapture and "0 条；未发现可见自绘文字" or "0 条；不支持 Drawing 采集"))
+                elseif not okRefresh then
+                    report("采集所选界面出错：" .. tostring(countOrErr))
                 end
             else
                 report("此位置没有可选界面，请重新点选窗口标题栏")
             end
         end)
-    end))
+    end
+    local function handlePickInput(input)
+        if not picking then return end
+        if input.KeyCode == Enum.KeyCode.Escape then
+            cancelPicking()
+            return
+        end
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local insetPoint = Vector2.new(input.Position.X, input.Position.Y)
+        local screenPoint = insetPoint
+        if GuiService then
+            local okInset, topLeft = pcall(function() return GuiService:GetGuiInset() end)
+            if okInset and topLeft ~= nil then
+                local okSum, shifted = pcall(function() return insetPoint + topLeft end)
+                if okSum and shifted then screenPoint = shifted end
+            end
+        end
+        if cancelPick and cancelPick.Visible and (visibleAt(cancelPick, insetPoint) or visibleAt(cancelPick, screenPoint)) then
+            cancelPicking()
+            return
+        end
+        picking = false
+        if pickerOverlay then pickerOverlay.Visible = false end
+        local target = pickWindow(insetPoint, screenPoint)
+        finishPicking(target)
+    end
+    track(UserInputService.InputBegan:Connect(handlePickInput))
+    if pickerOverlay and pickerOverlay.InputBegan then
+        track(pickerOverlay.InputBegan:Connect(handlePickInput))
+    end
+    if cancelPick and cancelPick.InputBegan then
+        track(cancelPick.InputBegan:Connect(function(input)
+            if not picking then return end
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                cancelPicking()
+            end
+        end))
+    end
 end
 
 if SETTINGS.mode == "collect" and type(Drawing) == "table" and type(Drawing.new) == "function" then
